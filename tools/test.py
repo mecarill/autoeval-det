@@ -183,6 +183,11 @@ def parse_args():
         default=0.1,
         type=float,
         help='temperature for softmax PCR merge weights')
+    parser.add_argument(
+        '--pcr-compactness-tau',
+        default=1.0,
+        type=float,
+        help='dispersion temperature for PCR compactness')
 
     args = parser.parse_args()
     if 'LOCAL_RANK' not in os.environ:
@@ -212,6 +217,7 @@ def apply_iou_filter(scores: torch.Tensor,
 
     consistency_iou = []
     consistency_closeness = []
+    compactness = []
     reliability = []
 
     for i in range(num_boxes):
@@ -242,18 +248,22 @@ def apply_iou_filter(scores: torch.Tensor,
                 beta=args.pcr_merge_beta,
                 merge_mode=args.pcr_merge_mode,
                 use_softmax=args.pcr_softmax_weights,
-                tau=args.pcr_softmax_tau)
+                tau=args.pcr_softmax_tau,
+                tau_disp=args.pcr_compactness_tau)
             consistency_iou.append(robust_features['robust_iou'].item())
-            consistency_closeness.append(
-                (1 - robust_features['center_l2']).clamp(0, 1).item())
+            consistency_closeness.append(robust_features['cc_maha'].item())
+            compactness.append(robust_features['compactness'].item())
         else:
             consistency_iou.append(0)
             consistency_closeness.append(0)
+            compactness.append(0)
            
             
         keep &= ~iou_with_remaining
      
-    return keep, torch.tensor(consistency_iou), torch.tensor(consistency_closeness), torch.tensor(reliability)
+    return (keep, torch.tensor(consistency_iou),
+            torch.tensor(consistency_closeness), torch.tensor(compactness),
+            torch.tensor(reliability))
 
     
 def main():
@@ -426,11 +436,13 @@ def main():
                     continue
                 iou_all = iou_all[first_filter.bool()][:, first_filter.bool()]
                 init_box = init_box[first_filter.bool()]
-                keep, consistency_iou, consistency_closeness, reliability = apply_iou_filter(score_all, iou_all, 0.5, init_box, args)
+                keep, consistency_iou, consistency_closeness, compactness, reliability = apply_iou_filter(score_all, iou_all, 0.5, init_box, args)
                 conf, _ = torch.sort(score_all[keep], descending=True)
                 
                 # consistency
-                iou_closeness = 0.5*consistency_iou + 0.5*consistency_closeness
+                iou_closeness = (
+                    0.5 * consistency_iou + 0.5 * consistency_closeness
+                ) * compactness
                 conf_down = sigmoid(conf, args.conf_th, args.slope_con, 0)
                 low_count = iou_closeness * conf_down
                 if low_count.sum()/keep.sum() > 0:
