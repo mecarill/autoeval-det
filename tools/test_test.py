@@ -39,10 +39,10 @@ from mmdet.datasets import build_dataset, get_loading_pipeline
 import seaborn as sns
 from scipy.optimize import linear_sum_assignment
 import torch.nn as nn
-import torchvision
 
 import torch.nn.functional as F
 from scipy.optimize import minimize
+from mmdet.core.post_processing import robust_box_merge
 
 
 
@@ -154,6 +154,35 @@ def parse_args():
     parser.add_argument('--task', default='car', type=str, help='task (e.g., car, pedestrian)')
     parser.add_argument('--detector', default='retinanet', type=str, help='task (e.g., retinanet, faster_rcnn)')
     parser.add_argument('--backbone', default='r50', type=str, help='backbone (e.g., r50, swin)')
+    parser.add_argument(
+        '--pcr-merge-mode',
+        choices=['weighted_mean', 'weighted_median'],
+        default='weighted_mean',
+        help='robust PCR box merge mode')
+    parser.add_argument(
+        '--pcr-association-iou-threshold',
+        default=0.5,
+        type=float,
+        help='IoU threshold used to associate pre-NMS boxes')
+    parser.add_argument(
+        '--pcr-merge-gamma',
+        default=1.0,
+        type=float,
+        help='IoU exponent for robust PCR box merge weights')
+    parser.add_argument(
+        '--pcr-merge-beta',
+        default=1.0,
+        type=float,
+        help='score exponent for robust PCR box merge weights')
+    parser.add_argument(
+        '--pcr-softmax-weights',
+        action='store_true',
+        help='use softmax-normalized confidence weights for robust PCR merge')
+    parser.add_argument(
+        '--pcr-softmax-tau',
+        default=0.1,
+        type=float,
+        help='temperature for softmax PCR merge weights')
 
     args = parser.parse_args()
     if 'LOCAL_RANK' not in os.environ:
@@ -178,7 +207,6 @@ def apply_iou_filter(scores: torch.Tensor,
     
     num_boxes = scores.size(0)
     sorted_indices = scores.sort(descending=True).indices
-    sorted_scores = scores[sorted_indices]
     keep = torch.ones(num_boxes, dtype=torch.bool)
 
 
@@ -189,10 +217,11 @@ def apply_iou_filter(scores: torch.Tensor,
     for i in range(num_boxes):
         if not keep[sorted_indices[i]]:
             continue
-        previous_keep = keep.clone()
         current_idx = sorted_indices[i]
-        iou_with_remaining = iou_values_all[current_idx] > iou_threshold
-        iou_with_remaining[current_idx] = False  
+        associated_boxes = iou_values_all[current_idx] >= iou_threshold
+        associated_boxes[current_idx] = True
+        iou_with_remaining = associated_boxes.clone()
+        iou_with_remaining[current_idx] = False
         
         removed_box = init_box[iou_with_remaining]
         remove_score = scores[iou_with_remaining] 
@@ -203,28 +232,20 @@ def apply_iou_filter(scores: torch.Tensor,
         reliability.append((args.alpha + (1-args.alpha) / (1 + np.exp(-args.slope_rel * (remove_score - args.conf_th)))).sum().item())
        
         if removed_box.numel() != 0: 
-          
-            x1_min = torch.min(removed_box[:, 0])
-            y1_min = torch.min(removed_box[:, 1])
-            x2_max = torch.max(removed_box[:, 2])
-            y2_max = torch.max(removed_box[:, 3])
-          
-            pseudo_bbox = torch.tensor([x1_min, y1_min, x2_max, y2_max])
-
-            center1_x = (pseudo_bbox[0] + pseudo_bbox[2]) / 2  
-            center1_y = (pseudo_bbox[1] + pseudo_bbox[3]) / 2  
-            
-            center2_x = (ref_bbox[0] + ref_bbox[2]) / 2 
-            center2_y = (ref_bbox[1] + ref_bbox[3]) / 2  
-            
-    
-            distance = torch.sqrt((center1_x - center2_x)**2 + (center1_y - center2_y)**2)
-            _, _, r1, r2 = ref_bbox
-            ref_dist  = torch.sqrt((r1 - center2_x)**2 + (r2 - center2_y)**2) / 2
-
-            pseudo_iou = torchvision.ops.box_iou(init_box[current_idx].unsqueeze(0) , pseudo_bbox.unsqueeze(0))
-            consistency_iou.append(pseudo_iou.item())
-            consistency_closeness.append((1-distance/ref_dist).item())
+            robust_features = robust_box_merge(
+                init_box,
+                scores,
+                ref_bbox,
+                association_ious=iou_values_all[current_idx],
+                association_iou_threshold=args.pcr_association_iou_threshold,
+                gamma=args.pcr_merge_gamma,
+                beta=args.pcr_merge_beta,
+                merge_mode=args.pcr_merge_mode,
+                use_softmax=args.pcr_softmax_weights,
+                tau=args.pcr_softmax_tau)
+            consistency_iou.append(robust_features['robust_iou'].item())
+            consistency_closeness.append(
+                (1 - robust_features['center_l2']).clamp(0, 1).item())
         else:
             consistency_iou.append(0)
             consistency_closeness.append(0)
@@ -401,6 +422,10 @@ def main():
                 iou_all = torch.tensor(np.array(iou_all))
                 first_filter = score_all>0.05
                 score_all = score_all[first_filter.bool()]
+                if score_all.numel() == 0:
+                    continue
+                iou_all = iou_all[first_filter.bool()][:, first_filter.bool()]
+                init_box = init_box[first_filter.bool()]
                 keep, consistency_iou, consistency_closeness, reliability = apply_iou_filter(score_all, iou_all, 0.5, init_box, args)
                 conf, _ = torch.sort(score_all[keep], descending=True)
                 

@@ -6,6 +6,7 @@ work_dir/
 pycocotools/
 *.npy
 *.txt
+!requirements-venv.txt
 *.json
 *.json
 *.jpg
